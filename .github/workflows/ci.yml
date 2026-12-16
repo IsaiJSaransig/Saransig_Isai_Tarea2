@@ -1,0 +1,204 @@
+name: Integracion continua Comercial Andina
+
+'on':
+  push:
+    branches: [main]
+
+  pull_request:
+    branches: [main]
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+
+  validar_iac:
+    name: Validar infraestructura Bicep
+    runs-on: ubuntu-latest
+
+    env:
+      SNAP_SUB: '00000000-0000-0000-0000-000000000000'
+      SNAP_RG: 'rg-udla-iac-demo'
+      SNAP_LOCATION: 'eastus'
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Instalar version definida de Bicep
+        shell: bash
+        run: |
+          VERSION="$(tr -d '[:space:]' < .bicep-version)"
+
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+
+          mkdir -p "$RUNNER_TEMP/bicep-bin"
+
+          curl --fail --silent --show-error --location \
+            "https://github.com/Azure/bicep/releases/download/v${VERSION}/bicep-linux-x64" \
+            --output "$RUNNER_TEMP/bicep-bin/bicep"
+
+          chmod +x "$RUNNER_TEMP/bicep-bin/bicep"
+
+          echo "$RUNNER_TEMP/bicep-bin" >> "$GITHUB_PATH"
+
+      - name: Comprobar version de Bicep
+        shell: bash
+        run: bicep --version
+
+      - name: Compilar infraestructura
+        shell: bash
+        run: |
+          mkdir -p build/infra
+
+          bicep build main.bicep \
+            --outfile build/infra/main.json
+
+      - name: Ejecutar linter
+        shell: bash
+        run: bicep lint main.bicep
+
+      - name: Compilar parametros dev y test
+        shell: bash
+        run: |
+          bicep build-params params/dev.bicepparam \
+            --outfile build/infra/dev.parameters.json
+
+          bicep build-params params/test.bicepparam \
+            --outfile build/infra/test.parameters.json
+
+      - name: Validar Snapshot de desarrollo
+        shell: bash
+        run: |
+          bicep snapshot params/dev.bicepparam \
+            --mode validate \
+            --subscription-id "$SNAP_SUB" \
+            --resource-group "$SNAP_RG" \
+            --location "$SNAP_LOCATION"
+
+      - name: Validar Snapshot de pruebas
+        shell: bash
+        run: |
+          bicep snapshot params/test.bicepparam \
+            --mode validate \
+            --subscription-id "$SNAP_SUB" \
+            --resource-group "$SNAP_RG" \
+            --location "$SNAP_LOCATION"
+
+      - name: Registrar version e integridad de infraestructura
+        shell: bash
+        run: |
+          git rev-parse HEAD > build/infra/commit.txt
+
+          cd build/infra
+
+          sha256sum main.json \
+            dev.parameters.json \
+            test.parameters.json > SHA256SUMS
+
+      - name: Publicar infraestructura validada
+        uses: actions/upload-artifact@v7
+        with:
+          name: infraestructura-validada
+          path: build/infra/
+          if-no-files-found: error
+          retention-days: 7
+
+
+  
+  probar_app:
+    name: Probar aplicacion Python
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Preparar Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Comprobar sintaxis y ejecutar pruebas
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p build
+          python -m compileall -q app
+          python -m unittest discover -s tests -v 2>&1 | tee build/pruebas.log
+
+      - name: Conservar resultados de pruebas
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: evidencia-pruebas
+          path: build/pruebas.log
+          if-no-files-found: warn
+
+      - name: Empaquetar aplicacion comprobada
+        shell: bash
+        run: |
+          mkdir -p build/app
+
+          tar -czf build/app/portal-pedidos.tgz \
+            app/main.py app/__init__.py
+
+          git rev-parse HEAD > build/app/commit.txt
+
+          cd build/app
+          sha256sum portal-pedidos.tgz > SHA256SUMS
+
+      - name: Publicar aplicacion validada
+        uses: actions/upload-artifact@v7
+        with:
+          name: aplicacion-validada
+          path: build/app/
+          if-no-files-found: error
+          retention-days: 7
+
+  preparar_artefacto:
+    name: Preparar artefacto de entrega
+    needs: [validar_iac, probar_app]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar infraestructura
+        uses: actions/download-artifact@v8
+        with:
+          name: infraestructura-validada
+          path: salida/infra
+
+      - name: Descargar aplicacion
+        uses: actions/download-artifact@v8
+        with:
+          name: aplicacion-validada
+          path: salida/app
+
+      - name: Verificar integridad y trazabilidad
+        shell: bash
+        run: |
+          test "$(cat salida/infra/commit.txt)" = "$GITHUB_SHA"
+          test "$(cat salida/app/commit.txt)" = "$GITHUB_SHA"
+
+          (cd salida/infra && sha256sum -c SHA256SUMS)
+          (cd salida/app && sha256sum -c SHA256SUMS)
+
+          printf 'Commit: %s\nEjecucion: %s\n' \
+            "$GITHUB_SHA" "$GITHUB_RUN_ID" \
+            > salida/registro-entrega.txt
+
+          echo "Artefactos verificados correctamente"
+
+      - name: Publicar artefacto de entrega
+        uses: actions/upload-artifact@v7
+        with:
+          name: entrega-${{ github.sha }}
+          path: salida/
+          if-no-files-found: error
+          retention-days: 7
