@@ -11,14 +11,24 @@ def estado_por_tiempo(milisegundos):
     return "saludable" if milisegundos <= 500 else "revisar"
 
 
+def estado_salud():
+    """Obtiene el estado y el codigo HTTP de salud segun la configuracion."""
+    # Cumple el modo de mantenimiento: solo el valor "true" desactiva la salud.
+    mantenimiento = os.environ.get("MAINTENANCE_MODE", "false").strip().lower() == "true"
+    return ("mantenimiento", 503) if mantenimiento else ("activo", 200)
+
+
 class Manejador(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path not in ("/", "/salud"):
             self.send_error(404, "Ruta no encontrada")
             return
-        respuesta = {"aplicacion": "portal-pedidos", "estado": "activo", "version": "1.0"}
+
+        # La ruta de salud refleja mantenimiento; la pagina principal sigue activa.
+        estado, codigo = estado_salud() if self.path == "/salud" else ("activo", 200)
+        respuesta = {"aplicacion": "portal-pedidos", "estado": estado, "version": "1.0"}
         datos = json.dumps(respuesta).encode("utf-8")
-        self.send_response(200)
+        self.send_response(codigo)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(datos)))
         self.end_headers()

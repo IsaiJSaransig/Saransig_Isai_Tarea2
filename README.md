@@ -7,6 +7,16 @@ Ejemplo didáctico original de apoyo a los **tres materiales propios** y la **Ta
 - `main.bicep`: parámetros, validación de entornos, nombre estable, etiquetas y módulo reutilizable.
 - `modules/storage.bicep`: cuenta StorageV2 de ejemplo con HTTPS y TLS mínimo.
 - `params/dev.bicepparam` y `params/test.bicepparam`: dos configuraciones de entorno.
+- `app/`: portal Python y ruta de salud configurable mediante `MAINTENANCE_MODE`.
+- `tests/`: pruebas automatizadas de la aplicación.
+
+## Modo de mantenimiento y comprobación de entrega
+
+La ruta `GET /salud` responde HTTP 200 con estado `activo` cuando `MAINTENANCE_MODE` es `false` o no está definida. Con `MAINTENANCE_MODE=true`, responde HTTP 503 con estado `mantenimiento`. Las pruebas automatizadas verifican los tres casos.
+
+El workflow ejecuta las pruebas y publica el paquete de la aplicación. Un job posterior recupera ese mismo artefacto, lo ejecuta y exige HTTP 200 con estado `activo` antes de preparar la entrega. En una ejecución manual (`workflow_dispatch`) se puede seleccionar `true` o `false` para comprobar los dos escenarios.
+
+Las pruebas unitarias pueden ser satisfactorias con el mantenimiento activado porque prueban que ambas respuestas configuradas son correctas; no exigen que el servicio esté disponible para usuarios en todo momento. La comprobación de entrega es distinta: exige que el artefacto esté disponible para autorizar su publicación, por lo que falla con HTTP 503 mientras el mantenimiento esté activado.
 
 ## Prerrequisitos
 

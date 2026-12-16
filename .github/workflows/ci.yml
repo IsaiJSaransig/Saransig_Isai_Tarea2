@@ -8,6 +8,15 @@ name: Integracion continua Comercial Andina
     branches: [main]
 
   workflow_dispatch:
+    inputs:
+      maintenance_mode:
+        description: 'Activa el modo de mantenimiento para probar el bloqueo de entrega'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+        default: 'false'
+        required: true
 
 permissions:
   contents: read
@@ -162,9 +171,62 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  verificar_entrega:
+    name: Verificar disponibilidad de la aplicacion empaquetada
+    needs: [probar_app]
+    runs-on: ubuntu-latest
+    env:
+      # Permite ejecutar manualmente ambos escenarios; los demas eventos usan false.
+      MAINTENANCE_MODE: ${{ github.event.inputs.maintenance_mode || 'false' }}
+
+    steps:
+      - name: Recuperar la misma aplicacion validada
+        uses: actions/download-artifact@v8
+        with:
+          name: aplicacion-validada
+          path: artefacto
+
+      - name: Verificar integridad y ejecutar el artefacto
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd artefacto && sha256sum -c SHA256SUMS)
+
+          # Solo se extrae el paquete ya validado; no se vuelve a empaquetar.
+          mkdir -p ejecucion
+          tar -xzf artefacto/portal-pedidos.tgz -C ejecucion
+
+          PORT=8080 MAINTENANCE_MODE="$MAINTENANCE_MODE" \
+            python ejecucion/app/main.py > servidor.log 2>&1 &
+          servidor_pid=$!
+          trap 'kill "$servidor_pid" 2>/dev/null || true' EXIT
+
+          disponible=false
+          for intento in {1..20}; do
+            if curl --silent --output /dev/null http://127.0.0.1:8080/salud; then
+              disponible=true
+              break
+            fi
+            sleep 1
+          done
+          test "$disponible" = true || { cat servidor.log; exit 1; }
+
+          respuesta="$(curl --silent --show-error --write-out $'\n%{http_code}' \
+            http://127.0.0.1:8080/salud)"
+          codigo_http="${respuesta##*$'\n'}"
+          cuerpo="${respuesta%$'\n'*}"
+
+          # La entrega solo pasa si la aplicacion responde HTTP 200 y estado activo.
+          test "$codigo_http" = 200 || {
+            echo "Entrega rechazada: /salud respondio HTTP $codigo_http: $cuerpo"
+            cat servidor.log
+            exit 1
+          }
+          python -c 'import json, sys; assert json.loads(sys.argv[1])["estado"] == "activo"' "$cuerpo"
+
   preparar_artefacto:
     name: Preparar artefacto de entrega
-    needs: [validar_iac, probar_app]
+    needs: [validar_iac, probar_app, verificar_entrega]
     runs-on: ubuntu-latest
 
     steps:
